@@ -48,6 +48,7 @@ COPY --from=openai_tunnel /usr/bin/tunnel-client /usr/bin/tunnel-client
 COPY --from=openai_tunnel /usr/bin/cloudflared /usr/bin/cloudflared
 
 COPY unified_mcp.py /app/unified_mcp.py
+COPY diyhue_adapter.py /app/diyhue_adapter.py
 COPY state_store.py /app/state_store.py
 COPY migrate_second_brain.py /app/migrate_second_brain.py
 COPY bootstrap_second_brain.py /app/bootstrap_second_brain.py
@@ -61,7 +62,7 @@ COPY entrypoint.sh /entrypoint.sh
 
 # Keep the public diagnostic version aligned with the add-on release without
 # duplicating build-time version constants in multiple Python source files.
-RUN sed -i 's/VERSION = "2.2.0"/VERSION = "2.5.0"/' /app/unified_mcp.py \
+RUN sed -i 's/VERSION = "2.2.0"/VERSION = "2.5.4"/' /app/unified_mcp.py \
     && chmod a+x /run.sh /entrypoint.sh /usr/bin/tunnel-client /usr/bin/cloudflared \
     && ln -sf /usr/bin/tunnel-client /usr/local/bin/tunnel-client-runtime
 
