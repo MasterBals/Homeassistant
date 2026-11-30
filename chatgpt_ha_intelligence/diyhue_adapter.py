@@ -29,6 +29,7 @@ CORE = "http://supervisor/core/api"
 SUPERVISOR = "http://supervisor"
 CONFIG = Path("/homeassistant/diyhue/config.yaml")
 LIGHTS = CONFIG.with_name("lights.yaml")
+CERT = CONFIG.with_name("cert.pem")
 KEY = Path("/data/diyhue_adapter_key")
 OPTIONS = Path("/data/options.json")
 BACKUPS = Path("/data/diyhue_backups")
@@ -291,6 +292,8 @@ async def configure(mac: str, ip: str):
         key = local_key()
         if ha.get("homeAssistantToken") and ha.get("homeAssistantToken") != key:
             raise RuntimeError("Existing independent diyHue authentication preserved")
+        if LIGHTS.is_symlink() or CERT.is_symlink():
+            raise RuntimeError("Unexpected symlink in diyHue data")
         existing = yaml.safe_load(LIGHTS.read_text()) if LIGHTS.is_file() else {}
         if existing and not (key and ha.get("homeAssistantToken") == key):
             raise RuntimeError("Existing diyHue installation preserved; manual migration needed")
@@ -308,6 +311,7 @@ async def configure(mac: str, ip: str):
         changed_options = False
         changed_config = False
         stopped = False
+        removed_empty_cert = False
         try:
             if was_running:
                 await supervisor(http, "POST", "/stop", {})
@@ -315,7 +319,7 @@ async def configure(mac: str, ip: str):
             # Do not steal HTTP(S) ports from another installed service.
             for port in (80, 443):
                 with socket.socket() as probe:
-                    probe.bind((str(address), port))
+                    probe.bind(("0.0.0.0", port))
             await supervisor(http, "POST", "/options", {"options": newopts})
             changed_options = True
             ha.update(enabled=True, homeAssistantIp="127.0.0.1", homeAssistantPort=PROXY_PORT,
@@ -330,11 +334,23 @@ async def configure(mac: str, ip: str):
             data["discovery"] = True
             atomic_write(CONFIG, yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode())
             changed_config = True
+            # diyHue 2.0.46 generates a certificate only if the file is absent.
+            # A zero-length file is not a certificate and blocks this initialisation.
+            if CERT.is_file() and CERT.stat().st_size == 0:
+                CERT.unlink()
+                removed_empty_cert = True
             await supervisor(http, "POST", "/start", {})
         except Exception:
             # Restore prior settings if the transaction fails before completion.
+            # A timed-out start can still have succeeded. Stop the scoped app
+            # before restoring its files; do not overwrite a running config.
+            current = await supervisor(http, "GET", "/info")
+            if current.get("state") == "started" and (changed_config or changed_options):
+                await supervisor(http, "POST", "/stop", {})
             if changed_config:
                 atomic_write(CONFIG, previous, previous_mode)
+            if removed_empty_cert and not CERT.exists():
+                atomic_write(CERT, b"")
             if changed_options:
                 await supervisor(http, "POST", "/options", {"options": opts})
             if stopped:
