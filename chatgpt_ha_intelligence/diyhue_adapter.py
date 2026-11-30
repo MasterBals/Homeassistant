@@ -21,6 +21,8 @@ from typing import Any
 import httpx2
 import yaml
 from starlette.websockets import WebSocket, WebSocketDisconnect
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
 ADDON = "c863ef44_diyhue"
 CORE = "http://supervisor/core/api"
@@ -84,7 +86,7 @@ def client() -> httpx2.AsyncClient:
 
 async def supervisor(http, method, suffix, payload=None):
     kwargs = {} if payload is None else {"json": payload}
-    response = await http.request(method, SUPERVISOR + "/addons/" + ADDON + suffix, **kwargs)
+    response = await http.request(method, SUPERVISOR + "/addons/" + ADDON + suffix, timeout=120.0, **kwargs)
     response.raise_for_status()
     body = response.json()
     if body.get("result") != "ok":
@@ -149,22 +151,49 @@ async def diyhue_websocket(ws: WebSocket):
         async with client() as http:
             await send({"type": "auth_ok", "ha_version": "2026.11.0"})
 
-            async def poll(mid):
-                previous = await visible_states(http)
-                while True:
-                    await asyncio.sleep(1)
-                    current = await visible_states(http)
-                    for eid, state in current.items():
-                        old = previous.get(eid)
-                        if old is None or (old.get("state"), old.get("attributes")) != (state.get("state"), state.get("attributes")):
-                            await send({
-                                "id": mid, "type": "event",
-                                "event": {"event_type": "state_changed", "data": {
-                                    "entity_id": eid, "old_state": old, "new_state": state,
-                                }, "origin": "LOCAL", "time_fired": state.get("last_updated"),
-                                "context": state.get("context", {})},
-                            })
-                    previous = current
+            async def subscribe(mid):
+                # Use the official Supervisor WebSocket proxy rather than polling
+                # thousands of HA entities on a small Home Assistant host.
+                try:
+                    async with connect("ws://supervisor/core/websocket", open_timeout=10, max_size=16 * 1024 * 1024) as upstream:
+                        challenge = json.loads(await asyncio.wait_for(upstream.recv(), 10))
+                        if challenge.get("type") != "auth_required":
+                            raise RuntimeError("Unexpected HA handshake")
+                        await upstream.send(json.dumps({"type": "auth", "access_token": os.environ["SUPERVISOR_TOKEN"]}))
+                        auth_result = json.loads(await asyncio.wait_for(upstream.recv(), 10))
+                        if auth_result.get("type") != "auth_ok":
+                            raise RuntimeError("HA authentication rejected")
+                        await upstream.send(json.dumps({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}))
+                        ack = json.loads(await asyncio.wait_for(upstream.recv(), 10))
+                        if ack.get("type") != "result" or ack.get("id") != 1 or ack.get("success") is not True:
+                            raise RuntimeError("HA subscription rejected")
+                        await result(mid)
+                        async for raw in upstream:
+                            event = json.loads(raw)
+                            if event.get("type") != "event" or event.get("id") != 1:
+                                continue
+                            payload = event.get("event", {})
+                            if payload.get("event_type") != "state_changed":
+                                continue
+                            data = payload.get("data", {})
+                            state, old = data.get("new_state"), data.get("old_state")
+                            if included(state):
+                                # Never pass an old state of an unexposed entity.
+                                clean = dict(data, old_state=old if included(old) else None)
+                            elif included(old):
+                                # Notify diyHue that a removed or no-longer-exposed
+                                # light is unavailable, without passing its new data.
+                                clean = {"entity_id": old["entity_id"], "old_state": old,
+                                         "new_state": dict(old, state="unavailable")}
+                            else:
+                                continue
+                            await send({"id": mid, "type": "event",
+                                        "event": dict(payload, data=clean)})
+                except (WebSocketException, asyncio.TimeoutError, OSError, RuntimeError, ValueError):
+                    try:
+                        await ws.close(code=1011)
+                    except (RuntimeError, WebSocketDisconnect):
+                        pass
 
             while True:
                 msg = await ws.receive_json()
@@ -176,8 +205,7 @@ async def diyhue_websocket(ws: WebSocket):
                     if kind == "get_states":
                         await result(mid, list((await visible_states(http)).values()))
                     elif kind == "subscribe_events" and msg.get("event_type") == "state_changed" and subscription is None:
-                        await result(mid)
-                        subscription = asyncio.create_task(poll(mid))
+                        subscription = asyncio.create_task(subscribe(mid))
                     elif kind == "ping":
                         await send({"id": mid, "type": "pong"})
                     elif kind == "call_service":
@@ -195,7 +223,7 @@ async def diyhue_websocket(ws: WebSocket):
                         raise ValueError("Unsupported WebSocket command")
                 except (ValueError, httpx2.HTTPError):
                     await result(mid, error="Command rejected or Home Assistant unavailable")
-    except (WebSocketDisconnect, asyncio.TimeoutError, httpx2.HTTPError):
+    except (WebSocketDisconnect, asyncio.TimeoutError, httpx2.HTTPError, RuntimeError, ValueError):
         pass
     finally:
         if subscription is not None:
