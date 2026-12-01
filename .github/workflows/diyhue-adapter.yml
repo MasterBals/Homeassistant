@@ -1,0 +1,27 @@
+name: diyHue adapter checks
+
+on:
+  pull_request:
+    paths:
+      - 'chatgpt_ha_intelligence/**'
+      - '.github/workflows/diyhue-adapter.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install add-on runtime dependencies
+        run: |
+          python -m pip install 'mcp==2.1.1' 'httpx>=0.28,<1' 'websockets>=15,<16' 'PyYAML>=6.0.2,<7' 'uvicorn>=0.35,<1'
+      - name: Compile and test
+        working-directory: chatgpt_ha_intelligence
+        run: |
+          python -m py_compile diyhue_adapter.py unified_mcp.py
+          python -m unittest -v test_diyhue_adapter.py

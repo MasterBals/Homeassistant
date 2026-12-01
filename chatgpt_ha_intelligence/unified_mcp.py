@@ -16,7 +16,8 @@ from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
+import diyhue_adapter
 
 from state_store import (
     audit_add,
@@ -46,6 +47,19 @@ SOURCE_TOOL_COUNTS: dict[str, int] = {"admin": 0, "intelligence": 0}
 SOURCE_TOOL_NAMES: dict[str, list[str]] = {"admin": [], "intelligence": []}
 
 LOCAL_TOOL_SPECS = [
+    types.Tool(
+        name="DiyHueStatus",
+        description="Inspect the official diyHue add-on, local adapter and explicitly exposed light entities. No credentials returned.",
+        inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+    ),
+    types.Tool(
+        name="DiyHueConfigure",
+        description="Configure and start only the official diyHue add-on with a local restricted light adapter. Use only after explicit owner authorisation; preserves an existing independent diyHue installation.",
+        inputSchema={"type": "object", "properties": {
+            "mac": {"type": "string", "description": "Confirmed host interface MAC address"},
+            "ip": {"type": "string", "description": "Confirmed Home Assistant LAN IPv4 address"},
+        }, "required": ["mac", "ip"], "additionalProperties": False},
+    ),
     types.Tool(
         name="UnifiedStatus",
         description="Diagnose the unified Home Assistant MCP and show Admin/Intelligence availability plus Second Brain and audit status.",
@@ -283,7 +297,21 @@ async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.
 
     if source == "local":
         try:
-            result = local_call(upstream_name, arguments)
+            if upstream_name in ("DiyHueStatus", "DiyHueConfigure"):
+                try:
+                    if upstream_name == "DiyHueStatus":
+                        payload = await diyhue_adapter.status()
+                    else:
+                        payload = await diyhue_adapter.configure(arguments["mac"], arguments["ip"])
+                    result = text_result(payload)
+                except Exception as exc:
+                    # Never include configuration content, credentials or raw
+                    # upstream response bodies in audit logs or MCP responses.
+                    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                    result = text_result({"error": "diyHue operation failed", "type": type(exc).__name__,
+                                          "http_status": status_code}, is_error=True)
+            else:
+                result = local_call(upstream_name, arguments)
             failed = bool(getattr(result, "is_error", False))
             duration_ms = int((time.monotonic() - started) * 1000)
             safe_audit(source="local", public_tool=params.name, upstream_tool=upstream_name,
@@ -371,7 +399,7 @@ app = server.streamable_http_app(
     stateless_http=False,
     transport_security=security,
     host=HOST,
-    custom_starlette_routes=[Route("/health", health, methods=["GET"])],
+    custom_starlette_routes=[Route("/health", health, methods=["GET"]), WebSocketRoute("/api/websocket", diyhue_adapter.diyhue_websocket)],
 )
 
 
