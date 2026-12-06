@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import random
 import time
 import unicodedata
 import wave
@@ -19,6 +20,8 @@ import websockets
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO))
 _LOGGER = logging.getLogger("arlo-voice-listener")
+for noisy in ("httpcore", "httpx", "websockets"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 
 TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 HA_API = "http://supervisor/core/api"
@@ -115,14 +118,14 @@ class HAWebSocket:
 
     async def connect(self) -> None:
         self.ws = await websockets.connect(
-            HA_WS, ping_interval=20, ping_timeout=20, close_timeout=5,
+            HA_WS, ping_interval=20, ping_timeout=20, close_timeout=5, open_timeout=10,
             max_size=16 * 1024 * 1024,
         )
-        hello = json.loads(await self.ws.recv())
+        hello = json.loads(await asyncio.wait_for(self.ws.recv(), timeout=10))
         if hello.get("type") != "auth_required":
             raise RuntimeError(f"Unexpected websocket greeting: {hello}")
         await self.ws.send(json.dumps({"type": "auth", "access_token": self.token}))
-        auth = json.loads(await self.ws.recv())
+        auth = json.loads(await asyncio.wait_for(self.ws.recv(), timeout=10))
         if auth.get("type") != "auth_ok":
             raise RuntimeError(f"Home Assistant websocket authentication failed: {auth}")
         self.receiver_task = asyncio.create_task(self._receiver())
@@ -153,8 +156,8 @@ class HAWebSocket:
         body["id"] = msg_id
         fut = asyncio.get_running_loop().create_future()
         self.pending[msg_id] = fut
-        await self.ws.send(json.dumps(body))
         try:
+            await self.ws.send(json.dumps(body))
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self.pending.pop(msg_id, None)
@@ -162,6 +165,10 @@ class HAWebSocket:
     async def close(self) -> None:
         if self.ws is not None:
             await self.ws.close()
+        if self.receiver_task is not None:
+            self.receiver_task.cancel()
+            await asyncio.gather(self.receiver_task, return_exceptions=True)
+        self.ws = None
 
 class ArloVoiceListener:
     def __init__(self, token: str):
@@ -180,16 +187,27 @@ class ArloVoiceListener:
         self.sound_state: dict[str, str] = {}
         self.live_ready: dict[str, bool] = {camera: False for camera in CAMERAS}
         self.background_tasks: set[asyncio.Task] = set()
+        self.helper_values: dict[str, str] = {}
+        self.stream_lock = asyncio.Lock()
+        self.http_backoff_until = 0.0
 
     async def close(self) -> None:
         await self.http.aclose()
 
     async def set_helper(self, entity_id: str, value: str) -> None:
+        value = str(value)[:255]
+        if self.helper_values.get(entity_id) == value or time.monotonic() < self.http_backoff_until:
+            return
         try:
-            await self.http.post(
+            response = await self.http.post(
                 f"{HA_API}/services/input_text/set_value",
-                json={"entity_id": entity_id, "value": str(value)[:255]},
+                json={"entity_id": entity_id, "value": value},
+                timeout=5.0,
             )
+            if response.status_code >= 500:
+                self.http_backoff_until = time.monotonic() + 15.0
+            elif response.is_success:
+                self.helper_values[entity_id] = value
         except Exception as err:
             _LOGGER.debug("Unable to update %s: %s", entity_id, err)
 
@@ -209,8 +227,12 @@ class ArloVoiceListener:
             await self.set_helper(entity_id, value)
 
     async def get_state(self, entity_id: str) -> dict[str, Any] | None:
+        if time.monotonic() < self.http_backoff_until:
+            return None
         try:
-            response = await self.http.get(f"{HA_API}/states/{entity_id}")
+            response = await self.http.get(f"{HA_API}/states/{entity_id}", timeout=8.0)
+            if response.status_code >= 500:
+                self.http_backoff_until = time.monotonic() + 15.0
             if response.status_code != 200:
                 return None
             return response.json()
@@ -279,7 +301,9 @@ class ArloVoiceListener:
         while True:
             for camera, cfg in CAMERAS.items():
                 state = await self.get_state(camera)
-                attrs = (state or {}).get("attributes") or {}
+                if state is None:
+                    continue
+                attrs = state.get("attributes") or {}
                 url = attrs.get("last_video")
                 if url and url != self.seen_video.get(camera):
                     self.seen_video[camera] = str(url)
@@ -287,7 +311,9 @@ class ArloVoiceListener:
                         self.spawn(self.process_recording(camera, cfg, str(url)))
 
                 sound = await self.get_state(cfg["sound"])
-                current_sound = (sound or {}).get("state", "off")
+                if sound is None:
+                    continue
+                current_sound = sound.get("state", "off")
                 previous_sound = self.sound_state.get(camera, "off")
                 self.sound_state[camera] = current_sound
                 if (
@@ -303,7 +329,7 @@ class ArloVoiceListener:
                         )
                     except Exception as err:
                         _LOGGER.warning("Unable to start sound recording for %s: %s", cfg["label"], err)
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(5.0)
 
     async def reset_camera_stream(self, camera: str) -> None:
         try:
@@ -419,7 +445,8 @@ class ArloVoiceListener:
             proc = None
             try:
                 await self.camera_status(cfg, "Verbinde Dauerstream")
-                url = await self.stream_url(camera)
+                async with self.stream_lock:
+                    url = await self.stream_url(camera)
                 await self.camera_status(cfg, "HA-Stream-URL erhalten")
                 cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
                 if url.startswith("http://supervisor/core/"):
@@ -460,7 +487,7 @@ class ArloVoiceListener:
                             raise RuntimeError(f"Kein Audioframe innerhalb 45 s{detail}") from err
                         first_frame = False
                     else:
-                        frame = await proc.stdout.readexactly(FRAME_BYTES)
+                        frame = await asyncio.wait_for(proc.stdout.readexactly(FRAME_BYTES), timeout=45.0)
                     rms = frame_rms(frame)
                     if not speaking:
                         noise = noise * 0.985 + min(rms, max(noise * 3, 1200)) * 0.015
@@ -487,7 +514,7 @@ class ArloVoiceListener:
                         if silence >= END_SILENCE_FRAMES or len(speech) >= MAX_SPEECH_FRAMES:
                             frames = speech[:-silence] if silence and len(speech) > silence else speech
                             if len(frames) >= MIN_SPEECH_FRAMES:
-                                asyncio.create_task(self.process_segment(camera, cfg, b"".join(frames)))
+                                self.spawn(self.process_segment(camera, cfg, b"".join(frames)))
                             speaking = False
                             speech = []
                             hot = 0
@@ -522,7 +549,7 @@ class ArloVoiceListener:
                         await proc.wait()
                     except Exception:
                         pass
-            await asyncio.sleep(300 if failures >= 3 else 3)
+            await asyncio.sleep(300 if failures >= 3 else 10 + random.uniform(0, 3))
 
     async def run_once(self) -> None:
         self.ws = HAWebSocket(self.token)
@@ -535,25 +562,28 @@ class ArloVoiceListener:
         tasks.append(asyncio.create_task(self.recording_fallback_loop()))
         assert self.ws.receiver_task is not None
         tasks.append(self.ws.receiver_task)
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            exc = task.exception()
-            if exc:
-                raise exc
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for camera in self.live_ready:
+                self.live_ready[camera] = False
 
     async def run(self) -> None:
+        failures = 0
         while True:
+            started = time.monotonic()
             try:
                 await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception as err:
-                _LOGGER.exception("Arlo voice loop failed")
-                await self.status(f"Arlo Voice: Verbindung unterbrochen ({type(err).__name__})")
-                await asyncio.sleep(5)
+                _LOGGER.warning("Arlo voice connection interrupted: %s", type(err).__name__)
             finally:
                 if self.ws is not None:
                     try:
@@ -561,6 +591,18 @@ class ArloVoiceListener:
                     except Exception:
                         pass
                 self.ws = None
+                pending = list(self.background_tasks)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            if time.monotonic() - started >= 120:
+                failures = 0
+            failures = min(failures + 1, 6)
+            delay = min(120, 5 * 2 ** failures) + random.uniform(0, 3)
+            # Do not issue a helper REST write during a Core outage.
+            self.helper_values.clear()
+            _LOGGER.warning("Arlo reconnect in %.0f seconds (attempt %d)", delay, failures)
+            await asyncio.sleep(delay)
 
 async def main() -> None:
     if not TOKEN:

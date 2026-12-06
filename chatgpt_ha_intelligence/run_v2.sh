@@ -28,7 +28,7 @@ OPTIONS_MUTATED=0
 TUNNEL_RESTARTS=0
 
 opt() {
-  jq -r --arg key "$1" --arg fallback "$2" '.[$key] // $fallback' "${OPTIONS}"
+  jq -r --arg key "$1" --arg fallback "$2" 'if has($key) and .[$key] != null then .[$key] else $fallback end' "${OPTIONS}"
 }
 
 cleanup() {

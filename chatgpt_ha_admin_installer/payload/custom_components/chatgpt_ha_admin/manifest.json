@@ -1,7 +1,7 @@
 {
   "domain": "chatgpt_ha_admin",
   "name": "ChatGPT Home Assistant Admin",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "documentation": "https://github.com/MasterBals/Homeassistant",
   "issue_tracker": "https://github.com/MasterBals/Homeassistant/issues",
   "codeowners": ["@MasterBals"],

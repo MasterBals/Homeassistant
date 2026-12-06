@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.5.5
+
+- Move Admin file listing, reading, searching, log and journal reads off the Home Assistant event loop; prune backup/storage directory traversal and apply direct-read access checks.
+- Bound MCP discovery and calls by total deadlines, cache the last successful tool catalogue, and keep local tools available when Core is unreachable. Report availability separately from cached tool names; do not replay ambiguous writes.
+- Provide text fallback for structured-only upstream tool results.
+- Add Arlo reconnect backoff, serialize stream setup, reduce redundant polling and helper writes, cancel tasks on disconnect and bound stalled audio reads.
+- Respect explicit false add-on options and suppress verbose wire-level logs that may contain credentials.
+- Admin integration 2.1.2. A Core restart is required to load the changed integration; the existing installer handles this once per payload.
+
 ## 2.5.3
 
 - Synchronize the latest verified VCM36-W pairing findings into the authoritative `/data/second_brain.sqlite3` store through the revision-aware bootstrap path.

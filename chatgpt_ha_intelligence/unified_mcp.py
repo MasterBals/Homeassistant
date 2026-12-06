@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -40,6 +41,9 @@ LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO))
 logger = logging.getLogger("ha-unified-mcp")
+# Wire-level DEBUG logging can expose tokens and large response bodies.
+for noisy in ("httpcore", "httpcore2", "httpx", "httpx2", "websockets", "mcp.client", "mcp.shared"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 
 TOOL_ROUTES: dict[str, tuple[str, str]] = {}
 LAST_ERRORS: dict[str, str | None] = {"admin": None, "intelligence": None}
@@ -141,10 +145,44 @@ LOCAL_TOOL_SPECS = [
     ),
 ]
 LOCAL_TOOL_NAMES = {tool.name for tool in LOCAL_TOOL_SPECS}
+TOOL_ROUTES.update({name: ("local", name) for name in LOCAL_TOOL_NAMES})
+SOURCE_CACHE: dict[str, list[types.Tool]] = {"admin": [], "intelligence": []}
+SOURCE_CHECKED: dict[str, float] = {"admin": float("-inf"), "intelligence": float("-inf")}
+SOURCE_AVAILABLE = {"admin": False, "intelligence": False}
+REFRESH_LOCK = asyncio.Lock()
+CATALOG_TTL = 30.0
+RETRY_INTERVAL = 15.0
+DISCOVERY_DEADLINE = 8.0
+CALL_DEADLINE = 60.0
+
+
+def error_summary(exc: BaseException) -> str:
+    # Unwrap ExceptionGroup without printing potentially sensitive HTTP bodies.
+    if isinstance(exc, BaseExceptionGroup):
+        return "; ".join(dict.fromkeys(error_summary(item) for item in exc.exceptions))
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return type(exc).__name__ + (f" (HTTP {status})" if status else "")
+
+
+def mark_unavailable(source: str, exc: BaseException) -> None:
+    previous = LAST_ERRORS[source]
+    LAST_ERRORS[source] = error_summary(exc)
+    SOURCE_AVAILABLE[source] = False
+    SOURCE_CHECKED[source] = time.monotonic()
+    if previous != LAST_ERRORS[source]:
+        logger.warning("%s MCP unavailable: %s", source, LAST_ERRORS[source])
+
+
+def mark_available(source: str) -> None:
+    if LAST_ERRORS[source]:
+        logger.info("%s MCP recovered", source)
+    LAST_ERRORS[source] = None
+    SOURCE_AVAILABLE[source] = True
+
 
 
 @asynccontextmanager
-async def upstream(url: str, token: str, timeout: float = 300.0):
+async def upstream(url: str, token: str, timeout: float = CALL_DEADLINE):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with httpx2.AsyncClient(headers=headers, timeout=timeout) as http_client:
         transport = streamable_http_client(url, http_client=http_client)
@@ -153,35 +191,40 @@ async def upstream(url: str, token: str, timeout: float = 300.0):
 
 
 async def _list_source(source: str, url: str, token: str) -> list[types.Tool]:
+    interval = CATALOG_TTL if SOURCE_AVAILABLE[source] else RETRY_INTERVAL
+    if time.monotonic() - SOURCE_CHECKED[source] < interval:
+        return SOURCE_CACHE[source]
     try:
-        async with upstream(url, token, timeout=20.0) as client:
-            result = await client.list_tools()
+        async with asyncio.timeout(DISCOVERY_DEADLINE):
+            async with upstream(url, token, timeout=DISCOVERY_DEADLINE) as client:
+                result = await client.list_tools()
         tools = list(result.tools)
-        LAST_ERRORS[source] = None
+        SOURCE_CACHE[source] = tools
         SOURCE_TOOL_COUNTS[source] = len(tools)
         SOURCE_TOOL_NAMES[source] = [tool.name for tool in tools]
-        return tools
+        SOURCE_CHECKED[source] = time.monotonic()
+        mark_available(source)
     except Exception as exc:
-        LAST_ERRORS[source] = f"{type(exc).__name__}: {exc}"
-        SOURCE_TOOL_COUNTS[source] = 0
-        SOURCE_TOOL_NAMES[source] = []
-        logger.warning("%s MCP unavailable: %s", source, LAST_ERRORS[source])
-        return []
+        # Keep the last successful catalogue, but report live availability separately.
+        mark_unavailable(source, exc)
+    return SOURCE_CACHE[source]
 
 
 def status_payload() -> dict[str, Any]:
     return {
-        "status": "ok" if SOURCE_TOOL_COUNTS["admin"] > 0 and SOURCE_TOOL_COUNTS["intelligence"] > 0 else "degraded",
+        "status": "ok" if SOURCE_AVAILABLE["admin"] and SOURCE_AVAILABLE["intelligence"] else "degraded",
         "version": VERSION,
         "admin": {
-            "available": SOURCE_TOOL_COUNTS["admin"] > 0,
+            "available": SOURCE_AVAILABLE["admin"],
+            "catalog_cached": not SOURCE_AVAILABLE["admin"] and bool(SOURCE_CACHE["admin"]),
             "tool_count": SOURCE_TOOL_COUNTS["admin"],
             "tools": SOURCE_TOOL_NAMES["admin"],
             "error": LAST_ERRORS["admin"],
             "endpoint": ADMIN_URL,
         },
         "intelligence": {
-            "available": SOURCE_TOOL_COUNTS["intelligence"] > 0,
+            "available": SOURCE_AVAILABLE["intelligence"],
+            "catalog_cached": not SOURCE_AVAILABLE["intelligence"] and bool(SOURCE_CACHE["intelligence"]),
             "tool_count": SOURCE_TOOL_COUNTS["intelligence"],
             "tools": SOURCE_TOOL_NAMES["intelligence"],
             "error": LAST_ERRORS["intelligence"],
@@ -194,8 +237,15 @@ def status_payload() -> dict[str, Any]:
 
 
 async def refresh_tools() -> list[types.Tool]:
-    admin_tools = await _list_source("admin", ADMIN_URL, ADMIN_TOKEN)
-    intelligence_tools = await _list_source("intelligence", INTELLIGENCE_URL, INTELLIGENCE_TOKEN)
+    async with REFRESH_LOCK:
+        admin_tools, intelligence_tools = await asyncio.gather(
+            _list_source("admin", ADMIN_URL, ADMIN_TOKEN),
+            _list_source("intelligence", INTELLIGENCE_URL, INTELLIGENCE_TOKEN),
+        )
+        return merge_tools(admin_tools, intelligence_tools)
+
+
+def merge_tools(admin_tools: list[types.Tool], intelligence_tools: list[types.Tool]) -> list[types.Tool]:
     merged: list[types.Tool] = list(LOCAL_TOOL_SPECS)
     routes: dict[str, tuple[str, str]] = {name: ("local", name) for name in LOCAL_TOOL_NAMES}
 
@@ -209,12 +259,14 @@ async def refresh_tools() -> list[types.Tool]:
             routes[public_name] = (source, upstream_name)
             merged.append(tool)
 
+    changed = routes != TOOL_ROUTES
     TOOL_ROUTES.clear()
     TOOL_ROUTES.update(routes)
-    logger.info(
-        "Unified MCP catalog refreshed: admin=%d intelligence=%d local=%d public=%d",
-        SOURCE_TOOL_COUNTS["admin"], SOURCE_TOOL_COUNTS["intelligence"], len(LOCAL_TOOL_NAMES), len(TOOL_ROUTES),
-    )
+    if changed:
+        logger.info(
+            "Unified MCP catalog refreshed: admin=%d intelligence=%d local=%d public=%d",
+            SOURCE_TOOL_COUNTS["admin"], SOURCE_TOOL_COUNTS["intelligence"], len(LOCAL_TOOL_NAMES), len(TOOL_ROUTES),
+        )
     return merged
 
 
@@ -283,7 +335,7 @@ def local_call(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
 
 async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult | types.InputRequiredResult:
     arguments = params.arguments or {}
-    if params.name not in TOOL_ROUTES:
+    if params.name == "UnifiedStatus" or params.name not in TOOL_ROUTES:
         await refresh_tools()
     route = TOOL_ROUTES.get(params.name)
     if route is None:
@@ -339,8 +391,18 @@ async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.
         )
 
     try:
-        async with upstream(url, token) as client:
-            result = await client.call_tool(upstream_name, arguments)
+        # A transport timeout is ambiguous for mutations. Never retry automatically.
+        async with asyncio.timeout(CALL_DEADLINE):
+            async with upstream(url, token) as client:
+                result = await client.call_tool(upstream_name, arguments)
+        mark_available(source)
+        # Some upstream implementations return structured data without text.
+        # Preserve it and provide a textual representation for text-only clients.
+        structured = getattr(result, "structured_content", None)
+        if structured is None:
+            structured = getattr(result, "structuredContent", None)
+        if structured is not None and not getattr(result, "content", None):
+            result = result.model_copy(update={"content": text_result(structured).content})
         failed = bool(getattr(result, "is_error", False))
         duration_ms = int((time.monotonic() - started) * 1000)
         safe_audit(source=source, public_tool=params.name, upstream_tool=upstream_name,
@@ -351,14 +413,14 @@ async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.
         return result
     except Exception as exc:
         duration_ms = int((time.monotonic() - started) * 1000)
-        logger.exception("MCP_CALL source=%s tool=%s upstream=%s status=error duration_ms=%d",
-                         source, params.name, upstream_name, duration_ms)
-        LAST_ERRORS[source] = f"{type(exc).__name__}: {exc}"
+        logger.warning("MCP_CALL source=%s tool=%s upstream=%s status=error duration_ms=%d error=%s",
+                       source, params.name, upstream_name, duration_ms, error_summary(exc))
+        mark_unavailable(source, exc)
         safe_audit(source=source, public_tool=params.name, upstream_tool=upstream_name,
                    arguments=arguments, success=False, duration_ms=duration_ms,
                    error_text=LAST_ERRORS[source])
         return types.CallToolResult(
-            content=[types.TextContent(type="text", text=f"{source} MCP error: {exc}")],
+            content=[types.TextContent(type="text", text=f"{source} MCP unavailable: {LAST_ERRORS[source]}. If this was a write or action, verify its outcome before retrying.")],
             is_error=True,
         )
 

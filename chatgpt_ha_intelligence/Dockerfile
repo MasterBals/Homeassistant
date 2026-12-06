@@ -62,7 +62,7 @@ COPY entrypoint.sh /entrypoint.sh
 
 # Keep the public diagnostic version aligned with the add-on release without
 # duplicating build-time version constants in multiple Python source files.
-RUN sed -i 's/VERSION = "2.2.0"/VERSION = "2.5.4"/' /app/unified_mcp.py \
+RUN sed -i 's/VERSION = "2.2.0"/VERSION = "2.5.5"/' /app/unified_mcp.py \
     && chmod a+x /run.sh /entrypoint.sh /usr/bin/tunnel-client /usr/bin/cloudflared \
     && ln -sf /usr/bin/tunnel-client /usr/local/bin/tunnel-client-runtime
 

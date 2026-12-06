@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
+import time
 from pathlib import Path
 import shutil
 from typing import Any
@@ -78,14 +80,28 @@ class ConfigFileManager:
         base = self.resolve(path)
         if not base.exists():
             raise HomeAssistantError(f"Path not found: {path}")
-        paths = base.rglob("*") if recursive and base.is_dir() else base.glob("*") if base.is_dir() else [base]
+        def candidates():
+            if not base.is_dir():
+                yield base
+                return
+            for root, dirs, names in os.walk(base, followlinks=False):
+                dirs[:] = [d for d in dirs if d != STATE_DIR_NAME and
+                           (d != ".storage" or self.settings.get("allow_sensitive_files", False))]
+                for name in names:
+                    yield Path(root) / name
+                if not recursive:
+                    break
+
+        paths = candidates()
         results: list[dict[str, Any]] = []
         for item in paths:
             if len(results) >= max_results:
                 break
             try:
                 rel = self._relative(item)
-            except ValueError:
+                # Apply the same access policy as direct reads, including symlinks.
+                self.resolve(rel)
+            except (ValueError, HomeAssistantError, OSError):
                 continue
             if rel.startswith(f"{STATE_DIR_NAME}/"):
                 continue
@@ -103,8 +119,9 @@ class ConfigFileManager:
         target = self.resolve(path)
         if not target.is_file():
             raise HomeAssistantError(f"File not found: {path}")
-        data = target.read_bytes()
         limit = int(self.settings.get("max_read_bytes", 2_000_000))
+        with target.open("rb") as handle:
+            data = handle.read(limit + 1)
         if len(data) > limit:
             raise HomeAssistantError(
                 f"File is {len(data)} bytes, exceeding max_read_bytes={limit}. Search it instead."
@@ -131,10 +148,13 @@ class ConfigFileManager:
             raise HomeAssistantError("query is required")
         results: list[dict[str, Any]] = []
         q = query.casefold()
+        deadline = time.monotonic() + 20.0
         for info in self.list_files(path, recursive=True, max_results=3000):
+            if time.monotonic() > deadline:
+                raise HomeAssistantError("Search exceeded 20 seconds; narrow the path or query")
             if len(results) >= max_results:
                 break
-            file_path = self.root / info["path"]
+            file_path = self.resolve(info["path"])
             if info["size"] > int(self.settings.get("max_read_bytes", 2_000_000)):
                 continue
             try:
@@ -270,7 +290,7 @@ class ConfigFileManager:
         replace_all: bool = False,
         reason: str = "MCP text replacement",
     ) -> dict[str, Any]:
-        current = self.read_text(path)
+        current = await self.hass.async_add_executor_job(self.read_text, path)
         count = current["content"].count(old)
         if count == 0:
             raise HomeAssistantError("Text to replace was not found")
